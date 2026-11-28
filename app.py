@@ -85,10 +85,8 @@ def main():
 
     with st.sidebar:
         st.header("Parámetros")
-        limite = st.number_input("Salida llena (% por salida)", 0.0, 100.0,
-                                 ev.LIMITE_LLENA, 0.5)
-        umbral = st.number_input("Bajo flujo (máx. % por salida)", 0.0,
-                                 100.0, ev.UMBRAL_BAJO, 0.5)
+        umbral = st.number_input("Umbral de flujo (% máx. por salida)", 1.0,
+                                 100.0, ev.UMBRAL, 0.5)
         if st.button("Limpiar todo"):
             st.session_state.version += 1
             st.session_state.df = pd.DataFrame(columns=COLS)
@@ -133,7 +131,7 @@ def main():
         return
 
     for f in objetivos:
-        r = ev.evaluar(filas, f, limite, umbral)
+        r = ev.evaluar(filas, f, umbral)
         st.markdown("---")
         st.subheader(f.titulo)
         if f.outs:
@@ -142,14 +140,10 @@ def main():
         for a in r.avisos:
             st.warning(a)
         (st.success if r.posible else st.error)(r.veredicto)
-        for c, (ok, razones) in r.candidatas.items():
-            if ok:
-                st.write(f"✅ **Salida {c}:** libre o con bajo flujo y "
-                         "cumple las reglas.")
-            else:
-                st.write(f"❌ **Salida {c}:**")
-                for z in razones:
-                    st.write(f"   - {z}")
+        for c, (ok, textos) in r.candidatas.items():
+            st.write(f"{'✅' if ok else '❌'} **Salida {c}:**")
+            for z in textos:
+                st.write(f"   - {z}")
         st.markdown(svg_diagrama(r.colores), unsafe_allow_html=True)
 
 

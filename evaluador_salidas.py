@@ -38,8 +38,7 @@ from dataclasses import dataclass, field
 # --------------------------------------------------------------------------
 CADENA_EXPORTACION = [4, 5, 8, 9, 11, 12, 14, 15]
 DESCARTES = [6, 7, 10, 13, 16, 17]
-LIMITE_LLENA = 15.0   # % por salida a partir del cual está llena
-UMBRAL_BAJO = 5.0     # % por salida máximo para considerar "bajo flujo"
+UMBRAL = 15.0   # % por salida: una salida está llena si lo supera
 
 
 # --------------------------------------------------------------------------
@@ -92,7 +91,13 @@ def parsear_linea(texto):
             {"£": "8", "S": "5", "B": "8", "l": "1", "I": "1", "|": "1"}))
     tokens = [t for t in tokens if re.search(r"\w", t)]
     # El OCR confunde la letra O con el cero: se corrige donde hay números.
-    tokens = ["0" if t in ("O", "o") else t for t in tokens]
+    nuevos = []
+    for t in tokens:
+        if re.fullmatch(r"[0Oo]+", t):
+            nuevos.extend("0" * len(t))   # "OO" son dos columnas en cero
+        else:
+            nuevos.append(t)
+    tokens = nuevos
     if len(tokens) < 12 or not _ES_INT.match(tokens[0]):
         return None
     decs = [i for i, t in enumerate(tokens) if _ES_DEC.match(t)]
@@ -102,13 +107,23 @@ def parsear_linea(texto):
     pct_i = decs[-2] if len(decs) >= 2 else decs[-1]
     if pct_i < 6:
         return None
-    try:
-        unidades = int(tokens[pct_i - 1])
-        c = [int(t) for t in tokens[pct_i - 5:pct_i - 1]]
-    except ValueError:
+    if not _ES_INT.match(tokens[pct_i - 1]):
         return None
+    unidades = int(tokens[pct_i - 1])
+    # Números justo antes de las unidades: deberían ser C1..C4.
+    ini = pct_i - 1
+    while ini > 1 and _ES_INT.match(tokens[ini - 1]):
+        ini -= 1
+    corrida = tokens[ini:pct_i - 1]
+    # Si el OCR inventó ceros de más ("0 OO"), se quitan desde la derecha.
+    while len(corrida) > 4 and corrida[-1] == "0":
+        corrida.pop()
+    if len(corrida) < 4:
+        return None
+    resto_c = corrida[:-4]
+    c = [int(t) for t in corrida[-4:]]
     pct = float(tokens[pct_i].replace(",", "."))
-    cabeza = tokens[1:pct_i - 5]
+    cabeza = tokens[1:ini] + resto_c
     k = None
     for j in range(len(cabeza) - 2):
         if (_ES_INT.match(cabeza[j]) and _ES_INT.match(cabeza[j + 1])
@@ -197,7 +212,15 @@ class Resultado:
     colores: dict = field(default_factory=dict)      # salida -> color
 
 
-def evaluar(filas, objetivo, limite=LIMITE_LLENA, umbral=UMBRAL_BAJO):
+def evaluar(filas, objetivo, umbral=UMBRAL):
+    """Evalúa si se puede habilitar una salida más para la línea objetivo.
+
+    Una salida vecina se puede usar si:
+      - está libre, o la comparte una línea del mismo rango de peso, o
+      - la usa otra línea con 2 o más salidas y, al quitársela, las que le
+        quedan siguen por debajo del umbral:  % línea <= (n - 1) x umbral.
+    Una línea con una sola salida nunca pierde esa salida.
+    """
     res = Resultado(objetivo)
     outs = objetivo.outs
 
@@ -213,10 +236,10 @@ def evaluar(filas, objetivo, limite=LIMITE_LLENA, umbral=UMBRAL_BAJO):
             res.colores[o] = "azul"
         return res
 
-    if objetivo.por_salida <= limite:
+    if objetivo.por_salida <= umbral:
         res.avisos.append(
             f"La línea todavía no está llena: {fmt(objetivo.por_salida)}% "
-            f"por salida (límite {fmt(limite)}%).")
+            f"por salida (umbral {fmt(umbral)}%).")
 
     vecinas = []
     for o in outs:
@@ -229,28 +252,38 @@ def evaluar(filas, objetivo, limite=LIMITE_LLENA, umbral=UMBRAL_BAJO):
                         vecinas.append(c)
 
     for c in vecinas:
-        razones = []
+        razones, notas = [], []
         duenos = [f for f in filas if f is not objetivo and c in f.outs]
-        flujo = sum(f.por_salida for f in duenos)
-        if duenos and flujo > umbral:
-            razones.append(
-                f"no es de bajo flujo: lleva {fmt(flujo)}% por salida "
-                f"(máximo {fmt(umbral)}%)")
+        if not duenos:
+            notas.append("La salida está libre (ninguna línea la usa).")
         for f in duenos:
+            n = len(f.outs)
             if f.rango == objetivo.rango:
-                continue   # mismo rango de peso: se puede compartir
-            if len(f.outs) == 1:
+                notas.append(f"La comparte {f.calibre}, que tiene el mismo "
+                             "rango de peso.")
+            elif n == 1:
                 razones.append(
                     f"es la única salida de {f.calibre} "
-                    f"({f.desde}–{f.hasta}): no se puede quitar y no se "
-                    f"comparte con otro rango de peso")
+                    f"({f.desde}–{f.hasta}): no se puede quitar ni "
+                    "compartir con otro rango de peso")
             else:
-                resto = f.pct / (len(f.outs) - 1)
-                if resto > limite:
+                resto = f.pct / (n - 1)
+                tope = (n - 1) * umbral
+                if resto > umbral:
                     razones.append(
-                        f"quitarla a {f.calibre} ({f.desde}–{f.hasta}) "
-                        f"subiría su carga a {fmt(resto)}% por salida")
-        res.candidatas[c] = (not razones, razones)
+                        f"{f.calibre} ({f.desde}–{f.hasta}) usa {n} salidas "
+                        f"con {fmt(f.pct)}% en total; sin la {c} quedarían "
+                        f"{n - 1} salidas con {fmt(resto)}% cada una "
+                        f"(máximo {fmt(umbral)}%; el total debería ser "
+                        f"≤ {fmt(tope)}%)")
+                else:
+                    quedan = ", ".join(str(o) for o in f.outs if o != c)
+                    notas.append(
+                        f"Se puede liberar de {f.calibre} "
+                        f"({f.desde}–{f.hasta}): {fmt(f.pct)}% en total "
+                        f"≤ {fmt(tope)}%; le quedan las salidas {quedan} "
+                        f"con {fmt(resto)}% cada una.")
+        res.candidatas[c] = (not razones, razones if razones else notas)
 
     ok = [c for c, (v, _) in res.candidatas.items() if v]
     res.posible = bool(ok)
@@ -351,14 +384,10 @@ def lanzar_gui():
 
             par = ttk.Frame(self)
             par.pack(fill="x", padx=8, pady=6)
-            ttk.Label(par, text="Límite de salida llena (%):").pack(side="left")
-            self.v_limite = tk.StringVar(value=str(LIMITE_LLENA))
+            ttk.Label(par, text="Umbral de flujo (% máx. por salida):"
+                      ).pack(side="left")
+            self.v_umbral = tk.StringVar(value=str(UMBRAL))
             ttk.Spinbox(par, from_=1, to=100, increment=0.5, width=6,
-                        textvariable=self.v_limite).pack(side="left", padx=4)
-            ttk.Label(par, text="Bajo flujo (máx. % por salida):"
-                      ).pack(side="left", padx=(14, 0))
-            self.v_umbral = tk.StringVar(value=str(UMBRAL_BAJO))
-            ttk.Spinbox(par, from_=0, to=100, increment=0.5, width=6,
                         textvariable=self.v_umbral).pack(side="left", padx=4)
 
             ev = ttk.Frame(self)
@@ -526,10 +555,9 @@ def lanzar_gui():
             if filas is None:
                 return
             try:
-                limite = float(self.v_limite.get().replace(",", "."))
                 umbral = float(self.v_umbral.get().replace(",", "."))
             except ValueError:
-                messagebox.showerror("Parámetros", "Límite o umbral inválido.")
+                messagebox.showerror("Parámetros", "Umbral inválido.")
                 return
             objetivos = buscar_lineas(filas, self.v_calibre.get())
             if not objetivos:
@@ -537,7 +565,7 @@ def lanzar_gui():
                     "Sin coincidencias",
                     "No encontré líneas de exportación con ese calibre.")
                 return
-            self.resultados = [evaluar(filas, f, limite, umbral)
+            self.resultados = [evaluar(filas, f, umbral)
                                for f in objetivos]
             self.combo["values"] = [r.fila.titulo for r in self.resultados]
             self.combo.current(0)
@@ -565,13 +593,11 @@ def lanzar_gui():
                          "ok" if r.posible else "mal")
                 for c, (v, razones) in r.candidatas.items():
                     if v:
-                        t.insert("end", f"  • Salida {c}: SÍ. Está libre o "
-                                        "con bajo flujo y cumple las "
-                                        "reglas.\n", "ok")
+                        t.insert("end", f"  • Salida {c}: SÍ\n", "ok")
                     else:
                         t.insert("end", f"  • Salida {c}: NO\n", "mal")
-                        for z in razones:
-                            t.insert("end", f"       - {z}\n")
+                    for z in razones:
+                        t.insert("end", f"       - {z}\n")
                 t.insert("end", "\n")
             t.config(state="disabled")
 
